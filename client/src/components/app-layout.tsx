@@ -4,10 +4,16 @@ import {
   FolderOpen,
   Sun,
   Moon,
+  Map,
+  Navigation,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-const navItems = [{ href: "/", icon: FolderOpen, label: "Projects" }];
+const navItems = [
+  { href: "/", icon: FolderOpen, label: "Projects" },
+  { href: "/live-map", icon: Map, label: "Live Map" },
+  { href: "/flight-planner", icon: Navigation, label: "Flight Planner" },
+];
 
 export function AppLayout({ children }: { children: React.ReactNode }) {
   const [location] = useLocation();
@@ -38,7 +44,8 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
 
         {/* Nav items */}
         {navItems.map((item) => {
-          const isActive = location === item.href || location.startsWith("/projects");
+          const isActive =
+            item.href === "/" ? location === "/" || location.startsWith("/projects") : location === item.href;
           return (
             <Tooltip key={item.label} delayDuration={0}>
               <TooltipTrigger asChild>
