@@ -1,5 +1,6 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { queryClient, apiRequest } from "@/lib/queryClient";
+import { queryClient, apiRequest, API_BASE } from "@/lib/queryClient";
+import { EngineBanner } from "@/components/engine-status";
 import { Link } from "wouter";
 import type { Project } from "@shared/schema";
 import { useState } from "react";
@@ -18,7 +19,6 @@ import {
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Badge } from "@/components/ui/badge";
 import {
   Dialog,
   DialogContent,
@@ -79,11 +79,6 @@ export default function Dashboard() {
       p.location?.toLowerCase().includes(search.toLowerCase())
   );
 
-  const statusColor: Record<string, string> = {
-    active: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
-    processing: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
-    complete: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
-  };
 
   return (
     <div className="p-6 max-w-[1400px] mx-auto">
@@ -102,6 +97,8 @@ export default function Dashboard() {
           New Project
         </Button>
       </div>
+
+      <EngineBanner />
 
       {/* Toolbar */}
       <div className="flex items-center gap-3 mb-5">
@@ -178,13 +175,16 @@ export default function Dashboard() {
               >
                 {/* Thumbnail area */}
                 <div className="h-36 bg-gradient-to-br from-primary/10 via-accent/30 to-muted relative flex items-center justify-center">
-                  <div className="absolute inset-0 bg-[url('data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNDAiIGhlaWdodD0iNDAiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGRlZnM+PHBhdHRlcm4gaWQ9ImdyaWQiIHdpZHRoPSI0MCIgaGVpZ2h0PSI0MCIgcGF0dGVyblVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHBhdGggZD0iTSAwIDEwIEwgNDAgMTAgTSAxMCAwIEwgMTAgNDAiIGZpbGw9Im5vbmUiIHN0cm9rZT0icmdiYSgwLDAsMCwwLjAzKSIgc3Ryb2tlLXdpZHRoPSIxIi8+PC9wYXR0ZXJuPjwvZGVmcz48cmVjdCB3aWR0aD0iMTAwJSIgaGVpZ2h0PSIxMDAlIiBmaWxsPSJ1cmwoI2dyaWQpIi8+PC9zdmc+')] opacity-50" />
-                  <MapPin className="w-10 h-10 text-primary/30" />
-                  <div className="absolute top-3 right-3">
-                    <Badge className={`text-xs ${statusColor[project.status] || statusColor.active}`}>
-                      {project.status}
-                    </Badge>
-                  </div>
+                  {project.cover ? (
+                    <img
+                      src={`${API_BASE}/api/projects/${project.id}/thumb/${encodeURIComponent(project.cover)}`}
+                      alt=""
+                      className="absolute inset-0 w-full h-full object-cover"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <MapPin className="w-10 h-10 text-primary/30" />
+                  )}
                 </div>
                 {/* Info */}
                 <div className="p-4">
@@ -201,7 +201,7 @@ export default function Dashboard() {
                       )}
                     </div>
                     <DropdownMenu>
-                      <DropdownMenuTrigger asChild onClick={(e) => e.preventDefault()}>
+                      <DropdownMenuTrigger asChild onClick={(e) => { e.preventDefault(); e.stopPropagation(); }}>
                         <button className="p-1 rounded hover:bg-accent" data-testid={`button-menu-${project.id}`}>
                           <MoreVertical className="w-4 h-4 text-muted-foreground" />
                         </button>
@@ -210,8 +210,10 @@ export default function Dashboard() {
                         <DropdownMenuItem
                           className="text-destructive"
                           onClick={(e) => {
-                            e.preventDefault();
-                            deleteMutation.mutate(project.id);
+                            e.stopPropagation();
+                            if (window.confirm(`Delete "${project.name}" and all of its photos and results?`)) {
+                              deleteMutation.mutate(project.id);
+                            }
                           }}
                         >
                           <Trash2 className="w-4 h-4 mr-2" />
@@ -254,9 +256,6 @@ export default function Dashboard() {
                   <p className="text-xs text-muted-foreground truncate">{project.location || "No location"}</p>
                 </div>
                 <div className="flex items-center gap-4 text-xs text-muted-foreground shrink-0">
-                  <Badge className={`text-xs ${statusColor[project.status] || statusColor.active}`}>
-                    {project.status}
-                  </Badge>
                   <span className="tabular-nums">{project.imageCount} files</span>
                   <span>{new Date(project.createdAt).toLocaleDateString()}</span>
                 </div>

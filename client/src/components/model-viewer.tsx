@@ -1,309 +1,268 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
+import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
+import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader.js";
+import type { OutputManifest } from "@shared/schema";
 import { API_BASE } from "@/lib/queryClient";
+import { Button } from "@/components/ui/button";
+import { Loader2, RotateCcw, Grid3X3, Box } from "lucide-react";
 
-interface ModelViewerProps {
-  projectId?: number;
-  hasRealOutput?: boolean;
+type Model = NonNullable<OutputManifest["model"]>;
+
+async function loadModel(model: Model, onProgress: (fraction: number | null) => void): Promise<THREE.Object3D> {
+  const progress = (e: ProgressEvent) => onProgress(e.lengthComputable ? e.loaded / e.total : null);
+  const url = `${API_BASE}${model.url}`;
+  if (model.format === "glb") {
+    const draco = new DRACOLoader().setDecoderPath("./draco/");
+    try {
+      const gltf = await new GLTFLoader().setDRACOLoader(draco).loadAsync(url, progress);
+      return gltf.scene;
+    } finally {
+      draco.dispose();
+    }
+  }
+  const objLoader = new OBJLoader();
+  if (model.mtlUrl) {
+    const materials = await new MTLLoader().loadAsync(`${API_BASE}${model.mtlUrl}`);
+    materials.preload();
+    objLoader.setMaterials(materials);
+  }
+  return objLoader.loadAsync(url, progress);
 }
 
-export function ModelViewer({ projectId, hasRealOutput }: ModelViewerProps) {
+function disposeObject(root: THREE.Object3D) {
+  root.traverse((node) => {
+    const mesh = node as THREE.Mesh;
+    mesh.geometry?.dispose();
+    const materials = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+    for (const material of materials) {
+      for (const value of Object.values(material)) {
+        if (value instanceof THREE.Texture) value.dispose();
+      }
+      material.dispose();
+    }
+  });
+}
+
+/**
+ * Viewer for the textured mesh. The scene is drawn only when something changes
+ * (camera move, resize, load), so an idle viewer uses no GPU.
+ */
+export function ModelViewer({ model }: { model: Model }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
-  const animationRef = useRef<number>(0);
-  const [modelStatus, setModelStatus] = useState<"loading" | "demo" | "loaded" | "error">("loading");
+  const apiRef = useRef<{ reset: () => void; setWireframe: (on: boolean) => void; setFlat: (on: boolean) => void } | null>(null);
+  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [progress, setProgress] = useState<number | null>(null);
+  const [wireframe, setWireframe] = useState(false);
+  const [untextured, setUntextured] = useState(false);
+  const [stats, setStats] = useState<{ triangles: number } | null>(null);
 
   useEffect(() => {
-    if (!containerRef.current) return;
-
     const container = containerRef.current;
-    const width = container.clientWidth;
-    const height = container.clientHeight;
+    if (!container) return;
+    let disposed = false;
 
-    // Scene setup
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x1a1d23);
-    scene.fog = new THREE.Fog(0x1a1d23, 40, 80);
+    scene.background = new THREE.Color(0x15181d);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x556070, 2.2));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+    sun.position.set(1, 2, 1.5);
+    scene.add(sun);
 
-    // Camera
-    const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 1000);
-    camera.position.set(15, 12, 15);
-    camera.lookAt(0, 0, 0);
-
-    // Renderer
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setSize(width, height);
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 10000);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
-    rendererRef.current = renderer;
 
-    // Lights
-    const ambientLight = new THREE.AmbientLight(0x4488aa, 0.6);
-    scene.add(ambientLight);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.12;
+    controls.maxPolarAngle = Math.PI * 0.95;
 
-    const dirLight = new THREE.DirectionalLight(0xffeedd, 1.2);
-    dirLight.position.set(10, 15, 8);
-    dirLight.castShadow = true;
-    dirLight.shadow.mapSize.set(1024, 1024);
-    scene.add(dirLight);
-
-    const pointLight = new THREE.PointLight(0x00aaff, 0.4);
-    pointLight.position.set(-5, 8, -5);
-    scene.add(pointLight);
-
-    // Try to load a real model if available
-    let loadedReal = false;
-
-    async function tryLoadRealModel() {
-      if (!projectId || !hasRealOutput) {
-        buildDemoScene();
-        return;
-      }
-
-      try {
-        // Try loading the textured OBJ from ODM output
-        // ODM outputs: odm_texturing/odm_textured_model_geo.obj
-        // We'll try to fetch metadata about available outputs
-        const res = await fetch(`${API_BASE}/api/projects/${projectId}/output/all.zip`);
-        if (res.ok) {
-          // Real output exists — for now show demo with "real data" indicator
-          // Full PLY/OBJ parsing would require importing loaders dynamically
-          buildDemoScene();
-          setModelStatus("loaded");
-          loadedReal = true;
-          return;
-        }
-      } catch {
-        // No real output available
-      }
-
-      buildDemoScene();
-    }
-
-    function buildDemoScene() {
-      if (!loadedReal) setModelStatus("demo");
-
-      // Ground plane (terrain simulation)
-      const groundGeo = new THREE.PlaneGeometry(50, 50, 80, 80);
-      const vertices = groundGeo.attributes.position;
-      for (let i = 0; i < vertices.count; i++) {
-        const x = vertices.getX(i);
-        const y = vertices.getY(i);
-        const z =
-          Math.sin(x * 0.3) * Math.cos(y * 0.3) * 1.5 +
-          Math.sin(x * 0.7 + 1) * 0.5 +
-          Math.cos(y * 0.5) * 0.8;
-        vertices.setZ(i, z);
-      }
-      groundGeo.computeVertexNormals();
-
-      const groundMat = new THREE.MeshStandardMaterial({
-        color: 0x3a5a3a,
-        roughness: 0.85,
-        metalness: 0.05,
-        flatShading: true,
-      });
-      const ground = new THREE.Mesh(groundGeo, groundMat);
-      ground.rotation.x = -Math.PI / 2;
-      ground.position.y = -2;
-      ground.receiveShadow = true;
-      scene.add(ground);
-
-      // Buildings (cuboids)
-      const buildingMat = new THREE.MeshStandardMaterial({
-        color: 0x8899aa,
-        roughness: 0.4,
-        metalness: 0.2,
-      });
-
-      const buildings = [
-        { pos: [0, 0, 0], size: [3, 6, 3] },
-        { pos: [5, 0, -2], size: [2, 4, 2.5] },
-        { pos: [-4, 0, 3], size: [2.5, 8, 2.5] },
-        { pos: [3, 0, 5], size: [1.8, 3, 1.8] },
-        { pos: [-2, 0, -5], size: [3.5, 5, 2] },
-        { pos: [7, 0, 3], size: [2, 3.5, 2] },
-        { pos: [-6, 0, -3], size: [1.5, 2.5, 3] },
-      ];
-
-      buildings.forEach(({ pos, size }) => {
-        const geo = new THREE.BoxGeometry(size[0], size[1], size[2]);
-        const mesh = new THREE.Mesh(geo, buildingMat.clone());
-        mesh.position.set(pos[0], size[1] / 2 - 2, pos[2]);
-        mesh.castShadow = true;
-        mesh.receiveShadow = true;
-        scene.add(mesh);
-      });
-
-      // Point cloud effect (random scatter)
-      const pointsGeo = new THREE.BufferGeometry();
-      const pointCount = 3000;
-      const positions = new Float32Array(pointCount * 3);
-      const colors = new Float32Array(pointCount * 3);
-      for (let i = 0; i < pointCount; i++) {
-        positions[i * 3] = (Math.random() - 0.5) * 40;
-        positions[i * 3 + 1] = Math.random() * 8 - 2;
-        positions[i * 3 + 2] = (Math.random() - 0.5) * 40;
-
-        const g = 0.3 + Math.random() * 0.4;
-        colors[i * 3] = g * 0.6;
-        colors[i * 3 + 1] = g;
-        colors[i * 3 + 2] = g * 0.7;
-      }
-      pointsGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-      pointsGeo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-      const pointsMat = new THREE.PointsMaterial({
-        size: 0.08,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.6,
-      });
-      const pointCloud = new THREE.Points(pointsGeo, pointsMat);
-      scene.add(pointCloud);
-
-      // Grid
-      const grid = new THREE.GridHelper(50, 50, 0x333344, 0x222233);
-      grid.position.y = -2;
-      scene.add(grid);
-
-      // Axes
-      const axes = new THREE.AxesHelper(5);
-      axes.position.y = -1.9;
-      scene.add(axes);
-    }
-
-    tryLoadRealModel();
-
-    // Mouse interaction for orbiting
-    let mouseDown = false;
-    let mouseX = 0;
-    let mouseY = 0;
-    let rotationX = 0;
-    let rotationY = Math.PI / 6;
-    let radius = 20;
-
-    const onMouseDown = (e: MouseEvent) => {
-      mouseDown = true;
-      mouseX = e.clientX;
-      mouseY = e.clientY;
-    };
-
-    const onMouseMove = (e: MouseEvent) => {
-      if (!mouseDown) return;
-      const dx = e.clientX - mouseX;
-      const dy = e.clientY - mouseY;
-      rotationX += dx * 0.005;
-      rotationY = Math.max(0.1, Math.min(Math.PI / 2.1, rotationY + dy * 0.005));
-      mouseX = e.clientX;
-      mouseY = e.clientY;
-    };
-
-    const onMouseUp = () => {
-      mouseDown = false;
-    };
-
-    const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      radius = Math.max(5, Math.min(50, radius + e.deltaY * 0.02));
-    };
-
-    container.addEventListener("mousedown", onMouseDown);
-    container.addEventListener("mousemove", onMouseMove);
-    container.addEventListener("mouseup", onMouseUp);
-    container.addEventListener("mouseleave", onMouseUp);
-    container.addEventListener("wheel", onWheel, { passive: false });
-
-    // Auto-rotate when not interacting
-    let lastInteraction = 0;
-
-    // Animation loop
-    const animate = () => {
-      animationRef.current = requestAnimationFrame(animate);
-
-      if (!mouseDown) {
-        const now = Date.now();
-        if (now - lastInteraction > 2000) {
-          rotationX += 0.002;
-        }
-      } else {
-        lastInteraction = Date.now();
-      }
-
-      camera.position.x = Math.sin(rotationX) * Math.cos(rotationY) * radius;
-      camera.position.y = Math.sin(rotationY) * radius;
-      camera.position.z = Math.cos(rotationX) * Math.cos(rotationY) * radius;
-      camera.lookAt(0, 0, 0);
-
+    let frame = 0;
+    const render = () => {
+      frame = 0;
+      // Damping keeps emitting "change" until the motion settles, which schedules the next frame.
+      controls.update();
       renderer.render(scene, camera);
     };
+    const requestRender = () => {
+      if (!frame && !disposed) frame = requestAnimationFrame(render);
+    };
+    controls.addEventListener("change", requestRender);
 
-    animate();
-
-    // Resize
-    const onResize = () => {
-      const w = container.clientWidth;
-      const h = container.clientHeight;
+    const resize = () => {
+      const w = container.clientWidth || 1;
+      const h = container.clientHeight || 1;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      requestRender();
+    };
+    const ro = new ResizeObserver(resize);
+    ro.observe(container);
+    resize();
+
+    let root: THREE.Object3D | null = null;
+    let radius = 10;
+    const originalMaterials = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
+    const flatMaterial = new THREE.MeshStandardMaterial({ color: 0xb8c0cc, roughness: 0.85, flatShading: true });
+
+    const resetView = () => {
+      controls.target.set(0, 0, 0);
+      camera.position.set(radius * 0.9, radius * 0.8, radius * 0.9);
+      camera.near = radius / 1000;
+      camera.far = radius * 100;
+      camera.updateProjectionMatrix();
+      controls.minDistance = radius / 200;
+      controls.maxDistance = radius * 20;
+      controls.update();
+      requestRender();
     };
 
-    const ro = new ResizeObserver(onResize);
-    ro.observe(container);
+    apiRef.current = {
+      reset: resetView,
+      setWireframe(on) {
+        root?.traverse((node) => {
+          const mesh = node as THREE.Mesh;
+          const materials = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+          for (const m of materials) (m as THREE.MeshStandardMaterial).wireframe = on;
+        });
+        flatMaterial.wireframe = on;
+        requestRender();
+      },
+      setFlat(on) {
+        root?.traverse((node) => {
+          const mesh = node as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          if (!originalMaterials.has(mesh)) originalMaterials.set(mesh, mesh.material);
+          mesh.material = on ? flatMaterial : originalMaterials.get(mesh)!;
+        });
+        requestRender();
+      },
+    };
+
+    setStatus("loading");
+    setProgress(null);
+    loadModel(model, (f) => !disposed && setProgress(f))
+      .then((object) => {
+        if (disposed) return disposeObject(object);
+        root = object;
+
+        // Survey outputs are Z-up; three.js is Y-up.
+        const pivot = new THREE.Group();
+        pivot.rotation.x = -Math.PI / 2;
+        pivot.add(object);
+        const box = new THREE.Box3().setFromObject(pivot);
+        const center = box.getCenter(new THREE.Vector3());
+        const wrapper = new THREE.Group();
+        wrapper.add(pivot);
+        wrapper.position.sub(center);
+        scene.add(wrapper);
+        radius = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.001);
+
+        let triangles = 0;
+        const anisotropy = renderer.capabilities.getMaxAnisotropy();
+        object.traverse((node) => {
+          const mesh = node as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          const geom = mesh.geometry;
+          triangles += (geom.index ? geom.index.count : geom.attributes.position.count) / 3;
+          const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const m of materials) {
+            const map = (m as THREE.MeshStandardMaterial).map;
+            if (map) {
+              map.anisotropy = anisotropy;
+              map.colorSpace = THREE.SRGBColorSpace;
+            }
+          }
+        });
+        setStats({ triangles: Math.round(triangles) });
+        setStatus("ready");
+        resetView();
+      })
+      .catch((err) => {
+        console.error("Model load failed", err);
+        if (!disposed) setStatus("error");
+      });
 
     return () => {
-      cancelAnimationFrame(animationRef.current);
-      container.removeEventListener("mousedown", onMouseDown);
-      container.removeEventListener("mousemove", onMouseMove);
-      container.removeEventListener("mouseup", onMouseUp);
-      container.removeEventListener("mouseleave", onMouseUp);
-      container.removeEventListener("wheel", onWheel);
+      disposed = true;
+      apiRef.current = null;
+      cancelAnimationFrame(frame);
       ro.disconnect();
+      controls.dispose();
+      if (root) disposeObject(root);
+      flatMaterial.dispose();
       renderer.dispose();
-      if (container.contains(renderer.domElement)) {
-        container.removeChild(renderer.domElement);
-      }
+      renderer.forceContextLoss();
+      renderer.domElement.remove();
     };
-  }, [projectId, hasRealOutput]);
+  }, [model.url, model.format]);
 
   return (
-    <div
-      ref={containerRef}
-      className="w-full h-full relative cursor-grab active:cursor-grabbing"
-      data-testid="model-viewer"
-    >
-      {/* Status indicator */}
-      <div className="absolute top-4 right-4 z-10">
-        {modelStatus === "demo" && (
-          <div className="bg-amber-500/20 border border-amber-500/30 text-amber-300 text-xs px-2.5 py-1 rounded-md backdrop-blur">
-            Demo Scene — Process images to generate real 3D model
+    <div className="w-full h-full relative bg-[#15181d]" data-testid="model-viewer">
+      <div ref={containerRef} className="absolute inset-0 cursor-grab active:cursor-grabbing" />
+
+      {status === "loading" && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/70 text-sm pointer-events-none">
+          <Loader2 className="w-6 h-6 animate-spin" />
+          Loading model{progress != null ? ` ${Math.round(progress * 100)}%` : "…"}
+        </div>
+      )}
+      {status === "error" && (
+        <div className="absolute inset-0 flex items-center justify-center text-sm text-red-300">
+          The 3D model could not be loaded.
+        </div>
+      )}
+
+      {status === "ready" && (
+        <>
+          <div className="absolute top-3 right-3 flex gap-1.5">
+            <Button size="sm" variant="secondary" className="h-8" onClick={() => apiRef.current?.reset()} title="Reset view">
+              <RotateCcw className="w-4 h-4" />
+            </Button>
+            <Button
+              size="sm"
+              variant={untextured ? "default" : "secondary"}
+              className="h-8"
+              title="Show geometry without texture"
+              onClick={() => {
+                apiRef.current?.setFlat(!untextured);
+                setUntextured(!untextured);
+              }}
+            >
+              <Box className="w-4 h-4" />
+            </Button>
+            <Button
+              size="sm"
+              variant={wireframe ? "default" : "secondary"}
+              className="h-8"
+              title="Wireframe"
+              onClick={() => {
+                apiRef.current?.setWireframe(!wireframe);
+                setWireframe(!wireframe);
+              }}
+            >
+              <Grid3X3 className="w-4 h-4" />
+            </Button>
           </div>
-        )}
-        {modelStatus === "loaded" && (
-          <div className="bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs px-2.5 py-1 rounded-md backdrop-blur">
-            Real Output Available
+          <div className="absolute bottom-3 left-3 text-xs text-white/50 pointer-events-none">
+            Drag to orbit · Right-drag to pan · Scroll to zoom
           </div>
-        )}
-      </div>
-      {/* HUD overlay */}
-      <div className="absolute bottom-4 left-4 flex items-center gap-2 text-xs text-white/60 pointer-events-none">
-        <span>Drag to orbit</span>
-        <span>&middot;</span>
-        <span>Scroll to zoom</span>
-      </div>
-      <div className="absolute bottom-4 right-4 flex items-center gap-3 text-xs font-mono text-white/50 pointer-events-none tabular-nums">
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-full bg-red-500 inline-block" />X
-        </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-full bg-green-500 inline-block" />Y
-        </span>
-        <span className="flex items-center gap-1">
-          <span className="w-2 h-2 rounded-full bg-blue-500 inline-block" />Z
-        </span>
-      </div>
+          {stats && (
+            <div className="absolute bottom-3 right-3 text-xs font-mono text-white/50 pointer-events-none tabular-nums">
+              {stats.triangles.toLocaleString()} triangles
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }
+
+export default ModelViewer;

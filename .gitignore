@@ -1,8 +1,10 @@
 node_modules/
 dist/
+data/
 uploads/
 outputs/
 odm-data/
-data.db
 *.db
+*.db-shm
+*.db-wal
 .env

@@ -1,21 +1,13 @@
 import { Link, useLocation } from "wouter";
 import { useTheme } from "@/components/theme-provider";
-import { PerplexityAttribution } from "@/components/PerplexityAttribution";
 import {
-  LayoutDashboard,
   FolderOpen,
-  Settings,
   Sun,
   Moon,
-  Map,
 } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
-const navItems = [
-  { href: "/", icon: LayoutDashboard, label: "Dashboard" },
-  { href: "/", icon: FolderOpen, label: "Projects" },
-  { href: "/", icon: Map, label: "Map View" },
-];
+const navItems = [{ href: "/", icon: FolderOpen, label: "Projects" }];
 
 export function AppLayout({ children }: { children: React.ReactNode }) {
   const [location] = useLocation();
@@ -46,7 +38,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
 
         {/* Nav items */}
         {navItems.map((item) => {
-          const isActive = location === item.href || (item.href !== "/" && location.startsWith(item.href));
+          const isActive = location === item.href || location.startsWith("/projects");
           return (
             <Tooltip key={item.label} delayDuration={0}>
               <TooltipTrigger asChild>
@@ -89,23 +81,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           </TooltipContent>
         </Tooltip>
 
-        {/* Settings */}
-        <Tooltip delayDuration={0}>
-          <TooltipTrigger asChild>
-            <button
-              className="w-10 h-10 rounded-lg flex items-center justify-center text-sidebar-foreground/60 hover:text-sidebar-foreground hover:bg-sidebar-accent/50 transition-colors"
-              data-testid="nav-settings"
-            >
-              <Settings className="w-5 h-5" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="right" sideOffset={8}>
-            Settings
-          </TooltipContent>
-        </Tooltip>
-
         <div className="mt-2">
-          <PerplexityAttribution />
         </div>
       </aside>
 

@@ -43,9 +43,9 @@
   --chart-3: 150 50% 45%;
   --chart-4: 40 80% 55%;
   --chart-5: 25 85% 55%;
-  --font-sans: 'General Sans', 'Inter', sans-serif;
+  --font-sans: 'Inter Variable', 'Segoe UI', system-ui, sans-serif;
   --font-serif: Georgia, serif;
-  --font-mono: 'JetBrains Mono', Menlo, monospace;
+  --font-mono: 'JetBrains Mono Variable', Consolas, Menlo, monospace;
   --radius: .5rem;
   --shadow-2xs: 0px 1px 2px 0px hsl(215 25% 12% / 0.04);
   --shadow-xs: 0px 1px 3px 0px hsl(215 25% 12% / 0.06);

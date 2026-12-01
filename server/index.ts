@@ -1,83 +1,41 @@
 import express, { type Request, Response, NextFunction } from "express";
+import { createServer } from "http";
+import { exec } from "child_process";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
-import { createServer } from "http";
+import { HOST, PORT, DATA_DIR, log } from "./config";
+import * as jobs from "./jobs";
 
 const app = express();
 const httpServer = createServer(app);
 
-declare module "http" {
-  interface IncomingMessage {
-    rawBody: unknown;
-  }
-}
+app.use(express.json({ limit: "1mb" }));
 
-app.use(
-  express.json({
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
-    },
-  }),
-);
-
-app.use(express.urlencoded({ extended: false }));
-
-export function log(message: string, source = "express") {
-  const formattedTime = new Date().toLocaleTimeString("en-US", {
-    hour: "numeric",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: true,
-  });
-
-  console.log(`${formattedTime} [${source}] ${message}`);
-}
-
+// Log slow or failed API calls only; the UI polls, so logging every hit is pure noise.
 app.use((req, res, next) => {
+  if (!req.path.startsWith("/api")) return next();
   const start = Date.now();
-  const path = req.path;
-  let capturedJsonResponse: Record<string, any> | undefined = undefined;
-
-  const originalResJson = res.json;
-  res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
-    return originalResJson.apply(res, [bodyJson, ...args]);
-  };
-
   res.on("finish", () => {
-    const duration = Date.now() - start;
-    if (path.startsWith("/api")) {
-      let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
-
-      log(logLine);
-    }
+    const ms = Date.now() - start;
+    if (res.statusCode >= 400 || ms > 1000) log(`${req.method} ${req.path} ${res.statusCode} in ${ms}ms`, "api");
   });
-
   next();
 });
 
 (async () => {
-  await registerRoutes(httpServer, app);
+  registerRoutes(app);
 
-  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    console.error("Internal Server Error:", err);
-
-    if (res.headersSent) {
-      return next(err);
-    }
-
-    return res.status(status).json({ message });
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "Not found" });
   });
 
-  // importantly only setup vite in development and after
-  // setting up all the other routes so the catch-all route
-  // doesn't interfere with the other routes
+  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    const status = err.code === "LIMIT_FILE_SIZE" || err.code === "LIMIT_FILE_COUNT" ? 413 : err.status || err.statusCode || 500;
+    if (status >= 500) console.error(err);
+    res.status(status).json({ error: err.message || "Internal Server Error" });
+  });
+
   if (process.env.NODE_ENV === "production") {
     serveStatic(app);
   } else {
@@ -85,18 +43,22 @@ app.use((req, res, next) => {
     await setupVite(httpServer, app);
   }
 
-  // ALWAYS serve the app on the port specified in the environment variable PORT
-  // Other ports are firewalled. Default to 5000 if not specified.
-  // this serves both the API and the client.
-  // It is the only port that is not firewalled.
-  const port = parseInt(process.env.PORT || "5000", 10);
-  httpServer.listen(
-    {
-      port,
-      host: "0.0.0.0",
-    },
-    () => {
-      log(`serving on port ${port}`);
-    },
-  );
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(`Port ${PORT} is already in use. Close the other program or set PORT to a different number.`);
+      process.exit(1);
+    }
+    throw err;
+  });
+
+  httpServer.listen({ port: PORT, host: HOST }, () => {
+    const url = `http://localhost:${PORT}`;
+    log(`AeroMap is running at ${url}`);
+    log(`data folder: ${DATA_DIR}`);
+    jobs.recover();
+    if (process.env.AEROMAP_OPEN === "1") {
+      const opener = process.platform === "win32" ? `start "" "${url}"` : process.platform === "darwin" ? `open "${url}"` : `xdg-open "${url}"`;
+      exec(opener, () => {});
+    }
+  });
 })();

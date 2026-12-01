@@ -1,277 +1,282 @@
 import { useEffect, useRef, useState } from "react";
-import type { Upload, Project } from "@shared/schema";
-import { MapPin, Layers, ZoomIn, ZoomOut } from "lucide-react";
+import L from "leaflet";
+import "leaflet/dist/leaflet.css";
+import type { Upload, Project, OutputManifest, TileLayerInfo } from "@shared/schema";
+import { API_BASE } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
+import { MapPin, Ruler, Square, X, Check } from "lucide-react";
 
 interface MapViewerProps {
   uploads: Upload[];
   project: Project;
+  outputs?: OutputManifest;
 }
 
-export function MapViewer({ uploads, project }: MapViewerProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+const BASEMAP_KEY = "aeromap.basemap";
+type MeasureMode = "distance" | "area";
+
+const MAX_ZOOM = 24;
+
+function resultLayer(info: TileLayerInfo): L.TileLayer {
+  return L.tileLayer(`${API_BASE}${info.url}`, {
+    tms: info.tms,
+    bounds: info.bounds,
+    minNativeZoom: info.minZoom,
+    maxNativeZoom: info.maxZoom,
+    maxZoom: MAX_ZOOM,
+  });
+}
+
+/** Area of a polygon on the sphere, in square metres. */
+function geodesicArea(points: L.LatLng[]): number {
+  const R = 6378137;
+  const rad = Math.PI / 180;
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    sum += (b.lng - a.lng) * rad * (2 + Math.sin(a.lat * rad) + Math.sin(b.lat * rad));
+  }
+  return Math.abs((sum * R * R) / 2);
+}
+
+function formatDistance(m: number) {
+  return m >= 1000 ? `${(m / 1000).toFixed(2)} km (${(m / 1609.344).toFixed(2)} mi)` : `${m.toFixed(1)} m (${(m * 3.28084).toFixed(0)} ft)`;
+}
+function formatArea(m2: number) {
+  return m2 >= 10000
+    ? `${(m2 / 10000).toFixed(2)} ha (${(m2 / 4046.856).toFixed(2)} acres)`
+    : `${m2.toFixed(0)} m² (${(m2 * 10.7639).toFixed(0)} ft²)`;
+}
+
+export function MapViewer({ uploads, project, outputs }: MapViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [zoom, setZoom] = useState(14);
-  const [mapStyle, setMapStyle] = useState<"satellite" | "terrain">("satellite");
+  const mapRef = useRef<L.Map | null>(null);
+  const controlRef = useRef<L.Control.Layers | null>(null);
+  const photoLayerRef = useRef<L.LayerGroup | null>(null);
+  const resultLayersRef = useRef<L.Layer[]>([]);
+  const measureLayerRef = useRef<L.LayerGroup | null>(null);
+  const measurePointsRef = useRef<L.LatLng[]>([]);
+  const fittedRef = useRef<"none" | "photos" | "result">("none");
 
-  // Phoenix, AZ default coordinates
-  const centerLat = project.lat ? parseFloat(project.lat) : 33.4484;
-  const centerLng = project.lng ? parseFloat(project.lng) : -111.9737;
+  const [measureMode, setMeasureMode] = useState<MeasureMode | null>(null);
+  const [measureText, setMeasureText] = useState<string | null>(null);
 
+  const located = uploads.filter((u) => u.lat != null && u.lng != null);
+
+  // Create the map once.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const container = containerRef.current;
-    if (!canvas || !container) return;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const resizeCanvas = () => {
-      const w = container.clientWidth;
-      const h = container.clientHeight;
-      const dpr = Math.min(window.devicePixelRatio, 2);
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
-      canvas.style.width = w + "px";
-      canvas.style.height = h + "px";
-      ctx.scale(dpr, dpr);
-      drawMap(ctx, w, h);
+    if (!containerRef.current) return;
+    const map = L.map(containerRef.current, {
+      center: [project.lat ?? 20, project.lng ?? 0],
+      zoom: project.lat != null ? 16 : 2,
+      maxZoom: MAX_ZOOM,
+      preferCanvas: true,
+    });
+    // Offline by default: nothing outside this computer is contacted unless an online basemap is chosen.
+    const bases: Record<string, L.Layer> = {
+      "No basemap (offline)": L.layerGroup(),
+      "Satellite (online)": L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        { maxNativeZoom: 19, maxZoom: MAX_ZOOM, attribution: "Imagery &copy; Esri, Maxar, Earthstar Geographics" },
+      ),
+      "Streets (online)": L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxNativeZoom: 19,
+        maxZoom: MAX_ZOOM,
+        attribution: "&copy; OpenStreetMap contributors",
+      }),
     };
-
-    const drawMap = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
-      // Background
-      if (mapStyle === "satellite") {
-        // Dark satellite-like background
-        const grad = ctx.createLinearGradient(0, 0, w, h);
-        grad.addColorStop(0, "#1a2332");
-        grad.addColorStop(0.3, "#1d2b3a");
-        grad.addColorStop(0.6, "#1a2830");
-        grad.addColorStop(1, "#1c2535");
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
-
-        // Terrain features
-        const seed = centerLat * 1000 + centerLng * 100;
-        for (let i = 0; i < 40; i++) {
-          const x = ((Math.sin(seed + i * 7.3) + 1) / 2) * w;
-          const y = ((Math.cos(seed + i * 11.1) + 1) / 2) * h;
-          const r = 20 + Math.abs(Math.sin(i * 3.7)) * 80;
-          const grad2 = ctx.createRadialGradient(x, y, 0, x, y, r);
-          grad2.addColorStop(0, "rgba(45, 70, 55, 0.3)");
-          grad2.addColorStop(1, "rgba(30, 50, 45, 0)");
-          ctx.fillStyle = grad2;
-          ctx.beginPath();
-          ctx.arc(x, y, r, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        // Roads
-        ctx.strokeStyle = "rgba(80, 100, 120, 0.3)";
-        ctx.lineWidth = 1.5;
-        for (let i = 0; i < 8; i++) {
-          const y = ((Math.sin(seed + i * 5.7) + 1) / 2) * h;
-          ctx.beginPath();
-          ctx.moveTo(0, y);
-          for (let x = 0; x < w; x += 20) {
-            ctx.lineTo(x, y + Math.sin(x * 0.01 + i) * 10);
-          }
-          ctx.stroke();
-        }
-        for (let i = 0; i < 6; i++) {
-          const x = ((Math.cos(seed + i * 4.3) + 1) / 2) * w;
-          ctx.beginPath();
-          ctx.moveTo(x, 0);
-          for (let y = 0; y < h; y += 20) {
-            ctx.lineTo(x + Math.cos(y * 0.01 + i) * 10, y);
-          }
-          ctx.stroke();
-        }
-
-        // Building blocks
-        ctx.fillStyle = "rgba(60, 75, 90, 0.25)";
-        for (let i = 0; i < 25; i++) {
-          const bx = ((Math.sin(seed + i * 13.3) + 1) / 2) * w;
-          const by = ((Math.cos(seed + i * 17.7) + 1) / 2) * h;
-          const bw = 10 + Math.abs(Math.sin(i * 2.1)) * 30;
-          const bh = 10 + Math.abs(Math.cos(i * 3.3)) * 25;
-          ctx.fillRect(bx, by, bw, bh);
-        }
-      } else {
-        // Terrain style
-        const grad = ctx.createLinearGradient(0, 0, w, h);
-        grad.addColorStop(0, "#e8e0d0");
-        grad.addColorStop(0.5, "#ddd5c5");
-        grad.addColorStop(1, "#e5ddd0");
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
-
-        // Contour lines
-        ctx.strokeStyle = "rgba(180, 160, 130, 0.4)";
-        ctx.lineWidth = 0.8;
-        for (let i = 0; i < 15; i++) {
-          ctx.beginPath();
-          const baseY = (i / 15) * h;
-          for (let x = 0; x < w; x += 5) {
-            const y = baseY + Math.sin(x * 0.02 + i * 0.5) * 20 + Math.cos(x * 0.01) * 10;
-            if (x === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-        }
+    let saved: string | null = null;
+    try {
+      saved = localStorage.getItem(BASEMAP_KEY);
+    } catch {
+      // storage unavailable: stay offline
+    }
+    (bases[saved ?? ""] ?? bases["No basemap (offline)"]).addTo(map);
+    map.on("baselayerchange", (e) => {
+      try {
+        localStorage.setItem(BASEMAP_KEY, e.name);
+      } catch {
+        // not remembered, nothing else to do
       }
+    });
+    controlRef.current = L.control.layers(bases, {}, { position: "topright" }).addTo(map);
+    L.control.scale({ position: "bottomleft" }).addTo(map);
+    photoLayerRef.current = L.layerGroup().addTo(map);
+    controlRef.current.addOverlay(photoLayerRef.current, "Photo positions");
+    measureLayerRef.current = L.layerGroup().addTo(map);
+    mapRef.current = map;
 
-      // Grid overlay
-      ctx.strokeStyle = mapStyle === "satellite"
-        ? "rgba(100, 140, 180, 0.08)"
-        : "rgba(150, 130, 100, 0.15)";
-      ctx.lineWidth = 0.5;
-      const gridSize = 60;
-      for (let x = 0; x < w; x += gridSize) {
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
-        ctx.stroke();
-      }
-      for (let y = 0; y < h; y += gridSize) {
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
-        ctx.stroke();
-      }
-
-      // Upload markers
-      if (uploads.length > 0) {
-        // Scatter markers around center
-        uploads.forEach((upload, i) => {
-          const angle = (i / uploads.length) * Math.PI * 2;
-          const distance = 30 + Math.random() * (Math.min(w, h) * 0.3);
-          const px = w / 2 + Math.cos(angle + i * 0.3) * distance;
-          const py = h / 2 + Math.sin(angle + i * 0.3) * distance;
-
-          // Photo marker
-          ctx.fillStyle = upload.type === "photo" ? "rgba(0, 180, 200, 0.8)" : "rgba(255, 150, 50, 0.8)";
-          ctx.beginPath();
-          ctx.arc(px, py, 4, 0, Math.PI * 2);
-          ctx.fill();
-
-          // Glow
-          const glow = ctx.createRadialGradient(px, py, 0, px, py, 12);
-          glow.addColorStop(0, upload.type === "photo" ? "rgba(0, 180, 200, 0.2)" : "rgba(255, 150, 50, 0.2)");
-          glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-          ctx.fillStyle = glow;
-          ctx.beginPath();
-          ctx.arc(px, py, 12, 0, Math.PI * 2);
-          ctx.fill();
-        });
-
-        // Coverage polygon
-        if (uploads.length >= 3) {
-          ctx.strokeStyle = "rgba(0, 180, 200, 0.4)";
-          ctx.lineWidth = 1;
-          ctx.setLineDash([4, 4]);
-          const cx = w / 2;
-          const cy = h / 2;
-          const coverageRadius = Math.min(w, h) * 0.35;
-          ctx.beginPath();
-          ctx.ellipse(cx, cy, coverageRadius, coverageRadius * 0.7, 0.1, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.setLineDash([]);
-
-          // Coverage fill
-          ctx.fillStyle = "rgba(0, 180, 200, 0.05)";
-          ctx.beginPath();
-          ctx.ellipse(cx, cy, coverageRadius, coverageRadius * 0.7, 0.1, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-
-      // Center crosshair
-      ctx.strokeStyle = mapStyle === "satellite"
-        ? "rgba(255, 255, 255, 0.15)"
-        : "rgba(0, 0, 0, 0.1)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(w / 2 - 15, h / 2);
-      ctx.lineTo(w / 2 + 15, h / 2);
-      ctx.moveTo(w / 2, h / 2 - 15);
-      ctx.lineTo(w / 2, h / 2 + 15);
-      ctx.stroke();
-
-      // Coordinate label
-      ctx.font = "11px 'JetBrains Mono', monospace";
-      ctx.fillStyle = mapStyle === "satellite" ? "rgba(180, 200, 220, 0.6)" : "rgba(80, 70, 60, 0.6)";
-      ctx.textAlign = "left";
-      ctx.fillText(
-        `${centerLat.toFixed(4)}°N, ${Math.abs(centerLng).toFixed(4)}°W`,
-        12,
-        h - 12
-      );
-      ctx.textAlign = "right";
-      ctx.fillText(`Zoom: ${zoom}x`, w - 12, h - 12);
+    const ro = new ResizeObserver(() => map.invalidateSize());
+    ro.observe(containerRef.current);
+    return () => {
+      ro.disconnect();
+      map.remove();
+      mapRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-    resizeCanvas();
-    const ro = new ResizeObserver(resizeCanvas);
-    ro.observe(container);
+  // Photo positions from EXIF GPS.
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = photoLayerRef.current;
+    if (!map || !layer) return;
+    layer.clearLayers();
+    for (const u of located) {
+      const marker = L.circleMarker([u.lat!, u.lng!], {
+        radius: 4,
+        weight: 1,
+        color: "#ffffff",
+        fillColor: "#06b6d4",
+        fillOpacity: 0.9,
+      });
+      marker.bindPopup(() => {
+        const el = document.createElement("div");
+        el.style.width = "180px";
+        const img = document.createElement("img");
+        img.src = `${API_BASE}/api/projects/${u.projectId}/thumb/${encodeURIComponent(u.filename)}`;
+        img.style.cssText = "width:100%;border-radius:4px;display:block;margin-bottom:4px";
+        const label = document.createElement("div");
+        label.textContent = u.originalName + (u.altitude != null ? ` · ${u.altitude.toFixed(0)} m` : "");
+        label.style.fontSize = "11px";
+        el.append(img, label);
+        return el;
+      });
+      marker.addTo(layer);
+    }
+    if (located.length && fittedRef.current === "none") {
+      map.fitBounds(L.latLngBounds(located.map((u) => [u.lat!, u.lng!] as [number, number])).pad(0.2), { maxZoom: 19 });
+      fittedRef.current = "photos";
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploads]);
 
-    return () => ro.disconnect();
-  }, [zoom, mapStyle, uploads, centerLat, centerLng]);
+  // Orthophoto and elevation layers from processing results.
+  useEffect(() => {
+    const map = mapRef.current;
+    const control = controlRef.current;
+    if (!map || !control) return;
+    for (const layer of resultLayersRef.current) {
+      control.removeLayer(layer);
+      map.removeLayer(layer);
+    }
+    resultLayersRef.current = [];
+    if (!outputs) return;
+
+    const add = (info: TileLayerInfo | null, name: string, visible: boolean) => {
+      if (!info) return;
+      const layer = resultLayer(info);
+      if (visible) layer.addTo(map);
+      control.addOverlay(layer, name);
+      resultLayersRef.current.push(layer);
+    };
+    add(outputs.ortho, "Orthophoto", true);
+    add(outputs.dsm, "Elevation (surface)", false);
+    add(outputs.dtm, "Elevation (terrain)", false);
+    photoLayerRef.current?.eachLayer((l) => (l as L.CircleMarker).bringToFront?.());
+
+    const main = outputs.ortho ?? outputs.dsm ?? outputs.dtm;
+    if (main && fittedRef.current !== "result") {
+      map.fitBounds(main.bounds);
+      fittedRef.current = "result";
+    }
+  }, [outputs]);
+
+  // Measuring: click to add points, finish to keep the result on the map.
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = measureLayerRef.current;
+    if (!map || !layer || !measureMode) return;
+
+    measurePointsRef.current = [];
+    layer.clearLayers();
+    setMeasureText(measureMode === "distance" ? "Click points along the path" : "Click the corners of the area");
+    map.getContainer().style.cursor = "crosshair";
+    map.doubleClickZoom.disable();
+
+    const redraw = () => {
+      const pts = measurePointsRef.current;
+      layer.clearLayers();
+      const style = { color: "#f59e0b", weight: 2.5 };
+      if (measureMode === "area" && pts.length >= 3) {
+        L.polygon(pts, { ...style, fillOpacity: 0.15, interactive: false }).addTo(layer);
+        setMeasureText(`Area: ${formatArea(geodesicArea(pts))}`);
+      } else if (pts.length >= 2) {
+        L.polyline(pts, { ...style, interactive: false }).addTo(layer);
+        if (measureMode === "distance") {
+          let total = 0;
+          for (let i = 1; i < pts.length; i++) total += pts[i - 1].distanceTo(pts[i]);
+          setMeasureText(`Distance: ${formatDistance(total)}`);
+        }
+      }
+      for (const p of pts) {
+        L.circleMarker(p, { radius: 4, color: "#f59e0b", fillColor: "#ffffff", fillOpacity: 1, weight: 2, interactive: false }).addTo(layer);
+      }
+    };
+    const onClick = (e: L.LeafletMouseEvent) => {
+      measurePointsRef.current.push(e.latlng);
+      redraw();
+    };
+    map.on("click", onClick);
+    return () => {
+      map.off("click", onClick);
+      map.getContainer().style.cursor = "";
+      map.doubleClickZoom.enable();
+    };
+  }, [measureMode]);
+
+  const clearMeasure = () => {
+    setMeasureMode(null);
+    setMeasureText(null);
+    measureLayerRef.current?.clearLayers();
+  };
+
+  const hasContent = located.length > 0 || !!outputs?.ortho;
 
   return (
-    <div ref={containerRef} className="relative w-full h-full" data-testid="map-viewer">
-      <canvas ref={canvasRef} className="absolute inset-0" />
+    <div className="relative w-full h-full" data-testid="map-viewer">
+      <div ref={containerRef} className="absolute inset-0" />
 
-      {/* Map controls */}
-      <div className="absolute top-3 right-3 flex flex-col gap-1.5 z-10">
+      <div className="absolute top-3 left-14 z-[1000] flex items-center gap-1.5">
         <Button
           size="sm"
-          variant="secondary"
-          className="w-8 h-8 p-0 bg-background/80 backdrop-blur"
-          onClick={() => setZoom((z) => Math.min(22, z + 1))}
-          data-testid="button-zoom-in"
+          variant={measureMode === "distance" ? "default" : "secondary"}
+          className="h-8 shadow"
+          onClick={() => setMeasureMode("distance")}
+          data-testid="button-measure-distance"
         >
-          <ZoomIn className="w-4 h-4" />
+          <Ruler className="w-4 h-4 mr-1.5" /> Distance
         </Button>
         <Button
           size="sm"
-          variant="secondary"
-          className="w-8 h-8 p-0 bg-background/80 backdrop-blur"
-          onClick={() => setZoom((z) => Math.max(1, z - 1))}
-          data-testid="button-zoom-out"
+          variant={measureMode === "area" ? "default" : "secondary"}
+          className="h-8 shadow"
+          onClick={() => setMeasureMode("area")}
+          data-testid="button-measure-area"
         >
-          <ZoomOut className="w-4 h-4" />
+          <Square className="w-4 h-4 mr-1.5" /> Area
         </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          className="w-8 h-8 p-0 bg-background/80 backdrop-blur mt-1"
-          onClick={() => setMapStyle((s) => (s === "satellite" ? "terrain" : "satellite"))}
-          data-testid="button-map-style"
-        >
-          <Layers className="w-4 h-4" />
-        </Button>
+        {measureText && (
+          <div className="flex items-center gap-1 bg-background/95 rounded-md shadow pl-3 pr-1 h-8 text-xs font-medium tabular-nums">
+            {measureText}
+            {measureMode && (
+              <button className="p-1 rounded hover:bg-accent" onClick={() => setMeasureMode(null)} title="Finish">
+                <Check className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <button className="p-1 rounded hover:bg-accent" onClick={clearMeasure} title="Clear">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Legend */}
-      {uploads.length > 0 && (
-        <div className="absolute top-3 left-3 bg-background/80 backdrop-blur rounded-lg p-2.5 text-xs z-10">
-          <div className="flex items-center gap-2 mb-1">
-            <span className="w-2 h-2 rounded-full bg-cyan-500 inline-block" />
-            <span className="text-foreground/70">Photos ({uploads.filter((u) => u.type === "photo").length})</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-orange-500 inline-block" />
-            <span className="text-foreground/70">Videos ({uploads.filter((u) => u.type === "video").length})</span>
-          </div>
-        </div>
-      )}
-
-      {/* Empty state */}
-      {uploads.length === 0 && (
-        <div className="absolute inset-0 flex items-center justify-center z-10">
-          <div className="text-center bg-background/80 backdrop-blur rounded-xl p-6">
-            <MapPin className="w-8 h-8 text-muted-foreground mx-auto mb-2" />
-            <p className="text-sm text-muted-foreground">Upload files to see them on the map</p>
+      {!hasContent && (
+        <div className="absolute inset-x-0 bottom-6 flex justify-center z-[1000] pointer-events-none">
+          <div className="flex items-center gap-2 bg-background/90 backdrop-blur rounded-lg px-4 py-2 shadow text-sm text-muted-foreground">
+            <MapPin className="w-4 h-4" />
+            {uploads.length ? "These files have no GPS position" : "Upload geotagged photos to see them here"}
           </div>
         </div>
       )}
